@@ -53,6 +53,43 @@ impl PgCloudSqlConfig {
         }
     }
 
+    /// Build a configuration from a libpq-style keyword/value connection string.
+    ///
+    /// Accepted keywords: `host` (required, `project:instance` or
+    /// `project:region:instance`; the region segment is ignored because the
+    /// Cloud SQL Admin API addresses instances by project and instance only),
+    /// `dbname` (required, `database` is accepted as an alias), `user`,
+    /// `password`, and `sslmode` (accepted and ignored: transport TLS is
+    /// provided by the Cloud SQL mTLS 1.3 tunnel, so the local hop is always
+    /// opened with [`PgSslMode::Disable`]). Unrecognized keywords are rejected.
+    ///
+    /// Authentication mapping: `user` + `password` authenticates with the
+    /// static password; a `user` that parses as an [`IamPrincipal`] (an email
+    /// address, such as `app-sa@my-project.iam.gserviceaccount.com`) without a
+    /// `password` authenticates with Cloud SQL IAM using Application Default
+    /// Credentials; any other combination leaves authentication unset, and
+    /// [`Self::connect`] reports [`SqlxError::MissingAuth`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sqlx_cloud_sql_proxy::postgres::PgCloudSqlConfig;
+    ///
+    /// let config = PgCloudSqlConfig::from_connection_string(
+    ///     "host=my-project:my-pg-instance user=app password=secret dbname=appdb sslmode=disable",
+    /// )?;
+    /// # Ok::<_, sqlx_cloud_sql_proxy::SqlxError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlxError::Parse`] for malformed strings and
+    /// [`SqlxError::LoginToken`] if the IAM path cannot discover Application
+    /// Default Credentials.
+    pub fn from_connection_string(connection_string: &str) -> Result<Self, SqlxError> {
+        super::CloudSqlConnectionParams::parse(connection_string)?.into_pg_config()
+    }
+
     /// Create a configuration backed by an existing shared [`Dialer`].
     pub fn from_dialer(dialer: Arc<Dialer>, database: impl Into<String>) -> Self {
         Self {
@@ -78,6 +115,12 @@ impl PgCloudSqlConfig {
     pub fn credentials(mut self, credentials: Credentials) -> Self {
         self.dialer_source.set_credentials(credentials);
         self
+    }
+
+    /// The currently configured authentication mode, if any.
+    #[must_use]
+    pub fn auth_mode(&self) -> Option<&Auth> {
+        self.auth.as_ref()
     }
 
     /// Configure authentication explicitly via [`Auth`].
@@ -330,6 +373,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SqlxError::MissingAuth));
+    }
+
+    #[tokio::test]
+    async fn from_connection_string_uses_password_auth() {
+        let config = PgCloudSqlConfig::from_connection_string(
+            "user=app-runner@example.iam dbname=app sslmode=disable host=example:app-db",
+        )
+        .expect("valid connection string")
+        .password("app", "secret");
+        match config.auth_mode() {
+            Some(Auth::Password { username, .. }) => assert_eq!(username, "app"),
+            other => panic!("expected password auth, got {other:?}"),
+        }
     }
 
     #[test]

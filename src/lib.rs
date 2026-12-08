@@ -15,6 +15,12 @@ pub mod sqlx;
 
 pub use peer_filter::PeerFilter;
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub use crate::sqlx::CloudSqlConnectionParams;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub use crate::sqlx::SqlxError;
+
 #[cfg(feature = "mariadb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mariadb")))]
 pub use crate::sqlx::mariadb;

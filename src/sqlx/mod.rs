@@ -21,6 +21,7 @@ pub mod postgres;
 
 use core::fmt;
 use core::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,249 @@ use tokio::sync::oneshot;
 use crate::login_token::LoginTokenSource;
 use crate::principal::IamPrincipal;
 use crate::{Dialer, IpType, TcpServer};
+
+/// Parsed fields of a Cloud SQL keyword/value connection string shared by the
+/// PostgreSQL and MySQL connectors.
+///
+/// Convert into a runnable engine config with [`Self::into_pg_config`] or
+/// [`Self::into_mysql_config`], or through
+/// [`crate::postgres::PgCloudSqlConfig::from_connection_string`] /
+/// [`crate::mysql::MySqlCloudSqlConfig::from_connection_string`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSqlConnectionParams {
+    /// Cloud SQL project ID.
+    pub project: String,
+    /// Cloud SQL instance ID.
+    pub instance: String,
+    /// Database name.
+    pub database: String,
+    /// Database username, when the string carried one.
+    pub user: Option<String>,
+    /// Database password, when the string carried one.
+    pub password: Option<String>,
+}
+
+impl CloudSqlConnectionParams {
+    /// Parse a libpq-style keyword/value connection string.
+    ///
+    /// Accepted keywords: `host` (required, `project:instance` or
+    /// `project:region:instance`; the region segment is ignored because the
+    /// Cloud SQL Admin API addresses instances by project and instance only),
+    /// `dbname` (required, `database` is accepted as an alias), `user`,
+    /// `password`, and `sslmode` (accepted and ignored: transport TLS is
+    /// provided by the Cloud SQL mTLS 1.3 tunnel, so the local hop is always
+    /// opened without SSL). Unrecognized keywords are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlxError::Parse`] if a token is not `key=value`, a required
+    /// keyword (`host`, `dbname`) is missing, `host` is not a valid
+    /// `project:instance` (optionally `project:region:instance`) connection
+    /// name, or an unknown keyword is present.
+    pub fn parse(connection_string: &str) -> Result<Self, SqlxError> {
+        let pairs = split_connection_pairs(connection_string)?;
+        let mut project: Option<String> = None;
+        let mut instance: Option<String> = None;
+        let mut database: Option<String> = None;
+        let mut user: Option<String> = None;
+        let mut password: Option<String> = None;
+
+        for (key, value) in pairs {
+            match key.as_str() {
+                "host" => {
+                    let segments: Vec<&str> = value.split(':').collect();
+                    match segments.as_slice() {
+                        [project_id, instance_id] => {
+                            project = Some((*project_id).to_owned());
+                            instance = Some((*instance_id).to_owned());
+                        }
+                        [project_id, _region, instance_id] => {
+                            project = Some((*project_id).to_owned());
+                            instance = Some((*instance_id).to_owned());
+                        }
+                        _ => {
+                            return Err(SqlxError::Parse(format!(
+                                "host must be project:instance or project:region:instance, got `{value}`"
+                            )));
+                        }
+                    }
+                }
+                "dbname" | "database" => database = Some(value),
+                "user" => user = Some(value),
+                "password" => password = Some(value),
+                "sslmode" => {}
+                other => {
+                    return Err(SqlxError::Parse(format!(
+                        "unrecognized connection string keyword `{other}`"
+                    )));
+                }
+            }
+        }
+
+        let missing = |name: &str| {
+            SqlxError::Parse(format!(
+                "missing required `{name}` keyword in connection string"
+            ))
+        };
+        Ok(Self {
+            project: project.ok_or_else(|| missing("host"))?,
+            instance: instance.ok_or_else(|| missing("host"))?,
+            database: database.ok_or_else(|| missing("dbname"))?,
+            user,
+            password,
+        })
+    }
+
+    /// Convert the parsed fields into a runnable PostgreSQL
+    /// [`crate::postgres::PgCloudSqlConfig`].
+    ///
+    /// `user` + `password` maps to static password authentication; a `user`
+    /// without a `password` that parses as an [`IamPrincipal`] maps to Cloud
+    /// SQL IAM authentication with Application Default Credentials; any other
+    /// combination leaves authentication unset and `connect` on the returned
+    /// config reports [`SqlxError::MissingAuth`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlxError::LoginToken`] if the IAM path cannot discover
+    /// Application Default Credentials.
+    #[cfg(feature = "postgres")]
+    pub fn into_pg_config(self) -> Result<crate::postgres::PgCloudSqlConfig, SqlxError> {
+        let config =
+            crate::postgres::PgCloudSqlConfig::new(self.project, self.instance, self.database);
+        apply_auth_to_config(
+            self.user,
+            self.password,
+            config,
+            |config, user, password| config.password(user, password),
+            |config, principal| config.iam_ambient(principal),
+        )
+    }
+
+    /// Convert the parsed fields into a runnable MySQL
+    /// [`crate::mysql::MySqlCloudSqlConfig`].
+    ///
+    /// Authentication mapping is identical to [`Self::into_pg_config`]; IAM
+    /// database usernames are derived per engine from the [`IamPrincipal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlxError::LoginToken`] if the IAM path cannot discover
+    /// Application Default Credentials.
+    #[cfg(any(feature = "mysql", feature = "mariadb"))]
+    pub fn into_mysql_config(self) -> Result<crate::mysql::MySqlCloudSqlConfig, SqlxError> {
+        let config =
+            crate::mysql::MySqlCloudSqlConfig::new(self.project, self.instance, self.database);
+        apply_auth_to_config(
+            self.user,
+            self.password,
+            config,
+            |config, user, password| config.password(user, password),
+            |config, principal| config.iam_ambient(principal),
+        )
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mariadb"))]
+fn apply_auth_to_config<C>(
+    user: Option<String>,
+    password: Option<String>,
+    mut config: C,
+    with_password: impl FnOnce(C, String, String) -> C,
+    with_iam: impl FnOnce(C, IamPrincipal) -> Result<C, SqlxError>,
+) -> Result<C, SqlxError> {
+    if let (Some(user), Some(password)) = (&user, &password) {
+        config = with_password(config, user.clone(), password.clone());
+        return Ok(config);
+    }
+    if let Some(principal) = user
+        .as_deref()
+        .and_then(|user| user.parse::<IamPrincipal>().ok())
+    {
+        return with_iam(config, principal);
+    }
+    Ok(config)
+}
+
+impl FromStr for CloudSqlConnectionParams {
+    type Err = SqlxError;
+
+    fn from_str(connection_string: &str) -> Result<Self, Self::Err> {
+        Self::parse(connection_string)
+    }
+}
+
+impl fmt::Display for CloudSqlConnectionParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "host={}:{} dbname={}",
+            self.project, self.instance, self.database
+        )?;
+        if let Some(user) = &self.user {
+            write!(f, " user={user}")?;
+        }
+        if self.password.is_some() {
+            write!(f, " password=<redacted>")?;
+        }
+        Ok(())
+    }
+}
+
+/// Split a libpq-style keyword/value string into `(key, value)` pairs.
+///
+/// Values may be wrapped in single quotes; a backslash escapes the next
+/// character inside and outside quotes.
+fn split_connection_pairs(connection_string: &str) -> Result<Vec<(String, String)>, SqlxError> {
+    let mut pairs = Vec::new();
+    let mut rest = connection_string.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            return Err(SqlxError::Parse(format!(
+                "expected `key=value` near `{rest}`"
+            )));
+        };
+        let key = rest[..eq].trim_end();
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            return Err(SqlxError::Parse(format!(
+                "invalid key `{key}` (keys must not be empty or contain whitespace)"
+            )));
+        }
+        rest = rest[eq + 1..].trim_start();
+        let (value, remainder) = read_value(rest)?;
+        pairs.push((key.to_owned(), value));
+        rest = remainder.trim_start();
+    }
+    Ok(pairs)
+}
+
+fn read_value(rest: &str) -> Result<(String, &str), SqlxError> {
+    if let Some(quoted) = rest.strip_prefix('\'') {
+        let mut value = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some((_, escaped)) = chars.next() {
+                        value.push(escaped);
+                    } else {
+                        return Err(SqlxError::Parse(
+                            "unterminated escape in quoted connection string value".to_owned(),
+                        ));
+                    }
+                }
+                '\'' => return Ok((value, &quoted[index + 1..])),
+                _ => value.push(ch),
+            }
+        }
+        Err(SqlxError::Parse(
+            "unterminated quoted connection string value".to_owned(),
+        ))
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        Ok((rest[..end].to_owned(), &rest[end..]))
+    }
+}
 
 /// Default interval between IAM login-token refreshes for `sqlx` pools.
 ///
@@ -53,6 +297,9 @@ pub enum SqlxError {
     /// Neither static password nor IAM authentication was configured.
     #[error("authentication must be configured with password or IAM credentials")]
     MissingAuth,
+    /// Malformed connection string passed to a parser.
+    #[error("invalid connection string: {0}")]
+    Parse(String),
 }
 
 /// Database authentication mode for a `sqlx` Cloud SQL connection.
@@ -377,6 +624,68 @@ pub fn mysql_iam_username(principal: &IamPrincipal) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_connection_string_with_password() {
+        let params = CloudSqlConnectionParams::parse(
+            "user=app-runner@example.iam dbname=app sslmode=disable host=example:app-db",
+        )
+        .expect("valid connection string");
+        assert_eq!(params.project, "example");
+        assert_eq!(params.instance, "app-db");
+        assert_eq!(params.database, "app");
+        assert_eq!(params.user.as_deref(), Some("app-runner@example.iam"));
+        assert_eq!(params.password, None);
+    }
+
+    #[test]
+    fn parses_connection_string_with_quoted_values_and_region() {
+        let params = CloudSqlConnectionParams::parse(
+            "host='my-project:us-central1:my-instance' dbname='app db' user=app password='p \\\\ w'",
+        )
+        .expect("valid connection string");
+        assert_eq!(params.project, "my-project");
+        assert_eq!(params.instance, "my-instance");
+        assert_eq!(params.database, "app db");
+        assert_eq!(params.password.as_deref(), Some("p \\ w"));
+    }
+
+    #[test]
+    fn database_alias_is_accepted() {
+        let params = CloudSqlConnectionParams::parse("host=p:i database=appdb")
+            .expect("valid connection string");
+        assert_eq!(params.database, "appdb");
+    }
+
+    #[test]
+    fn rejects_missing_host_and_unknown_keywords() {
+        let missing_host = CloudSqlConnectionParams::parse("dbname=appdb").unwrap_err();
+        assert!(missing_host.to_string().contains("host"));
+
+        let unknown = CloudSqlConnectionParams::parse("host=p:i dbname=appdb bogus=1").unwrap_err();
+        assert!(unknown.to_string().contains("bogus"));
+
+        let bad_host =
+            CloudSqlConnectionParams::parse("host=only-project dbname=appdb").unwrap_err();
+        assert!(bad_host.to_string().contains("project:instance"));
+
+        let missing_dbname = CloudSqlConnectionParams::parse("host=p:i").unwrap_err();
+        assert!(missing_dbname.to_string().contains("dbname"));
+
+        let no_eq = CloudSqlConnectionParams::parse("host=p:i dbname").unwrap_err();
+        assert!(no_eq.to_string().contains("key=value"));
+    }
+
+    #[test]
+    fn connection_string_display_redacts_password() {
+        let params =
+            CloudSqlConnectionParams::parse("host=p:i user=app password=secret dbname=appdb")
+                .expect("valid connection string");
+        assert_eq!(
+            params.to_string(),
+            "host=p:i dbname=appdb user=app password=<redacted>"
+        );
+    }
 
     #[test]
     fn postgres_iam_username_formats_service_account_and_user() {

@@ -40,6 +40,46 @@ pool.close().await;
 # }
 ```
 
+### Connection string parsing (libpq-style keyword/value)
+
+```rust,no_run
+# #[cfg(feature = "postgres")]
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+use sqlx_cloud_sql_proxy::postgres::PgCloudSqlConfig;
+
+let config = PgCloudSqlConfig::from_connection_string(
+    "host=my-project:my-pg-instance user=app password=secret dbname=appdb sslmode=disable",
+)?;
+let pool = config.connect().await?;
+# pool.close().await;
+# Ok(())
+# }
+```
+
+`host` accepts `project:instance` or `project:region:instance` (the region is
+ignored — the Admin API addresses instances by project and instance). `user`
+plus `password` authenticates with the static password; a `user` that is an
+IAM email (for example `sa-name@my-project.iam.gserviceaccount.com`) without a
+`password` authenticates with Cloud SQL IAM using Application Default
+Credentials. `sslmode` is accepted and ignored: TLS is provided by the Cloud
+SQL mTLS 1.3 tunnel, so the local loopback hop is always opened without SSL.
+
+The same keyword/value format works for MySQL and MariaDB:
+
+```rust,no_run
+# #[cfg(feature = "mysql")]
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+use sqlx_cloud_sql_proxy::mysql::MySqlCloudSqlConfig;
+
+let config = MySqlCloudSqlConfig::from_connection_string(
+    "host=my-project:my-mysql-instance user=app password=secret dbname=appdb",
+)?;
+let pool = config.connect().await?;
+# pool.close().await;
+# Ok(())
+# }
+```
+
 ### MySQL / MariaDB with `sqlx`
 
 ```rust,no_run
