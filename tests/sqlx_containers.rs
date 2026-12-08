@@ -37,6 +37,29 @@ mod postgres_e2e {
 
     #[tokio::test]
     #[ignore = "requires docker compose up -d (postgres)"]
+    async fn postgres_connection_string_end_to_end() {
+        let pg_addr = container_addr("TEST_POSTGRES_PORT", 15432);
+        let mock = MockCloudSql::start(pg_addr, AdvertisedIps::PublicOnly).await;
+
+        let pool = PgCloudSqlConfig::from_connection_string(
+            "host=test-project:pg-instance user=testuser password=testpass dbname=testdb sslmode=disable",
+        )
+        .expect("valid connection string")
+        .ip_type(IpType::Public)
+        .credentials(MockCloudSql::credentials())
+        .endpoint(&mock.api_endpoint)
+        .port(mock.proxy_port)
+        .connect()
+        .await
+        .expect("connect from parsed connection string");
+
+        let (one,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(one, 1);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker compose up -d (postgres)"]
     async fn postgres_public_ip_pool_queries_and_transactions() {
         let pg_addr = container_addr("TEST_POSTGRES_PORT", 15432);
         let mock = MockCloudSql::start(pg_addr, AdvertisedIps::PublicOnly).await;

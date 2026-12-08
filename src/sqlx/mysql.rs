@@ -61,6 +61,31 @@ impl MySqlCloudSqlConfig {
         }
     }
 
+    /// Build a configuration from a libpq-style keyword/value connection string.
+    ///
+    /// Accepted keywords and the authentication mapping are documented on
+    /// [`crate::CloudSqlConnectionParams::parse`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sqlx_cloud_sql_proxy::mysql::MySqlCloudSqlConfig;
+    ///
+    /// let config = MySqlCloudSqlConfig::from_connection_string(
+    ///     "host=my-project:my-mysql-instance user=app password=secret dbname=appdb",
+    /// )?;
+    /// # Ok::<_, sqlx_cloud_sql_proxy::SqlxError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlxError::Parse`] for malformed strings and
+    /// [`SqlxError::LoginToken`] if the IAM path cannot discover Application
+    /// Default Credentials.
+    pub fn from_connection_string(connection_string: &str) -> Result<Self, SqlxError> {
+        super::CloudSqlConnectionParams::parse(connection_string)?.into_mysql_config()
+    }
+
     /// Create a configuration backed by an existing shared [`Dialer`].
     pub fn from_dialer(dialer: Arc<Dialer>, database: impl Into<String>) -> Self {
         Self {
@@ -86,6 +111,12 @@ impl MySqlCloudSqlConfig {
     pub fn credentials(mut self, credentials: Credentials) -> Self {
         self.dialer_source.set_credentials(credentials);
         self
+    }
+
+    /// The currently configured authentication mode, if any.
+    #[must_use]
+    pub fn auth_mode(&self) -> Option<&Auth> {
+        self.auth.as_ref()
     }
 
     /// Configure authentication explicitly via [`Auth`].
@@ -336,6 +367,19 @@ mod tests {
         assert_eq!(opts.get_port(), 33061);
         assert_eq!(opts.get_database(), Some("mydb"));
         assert_eq!(opts.get_charset(), "utf8mb4");
+    }
+
+    #[tokio::test]
+    async fn from_connection_string_uses_password_auth() {
+        let config = MySqlCloudSqlConfig::from_connection_string(
+            "user=app-runner@example.iam dbname=app host=example:app-db",
+        )
+        .expect("valid connection string")
+        .password("app", "secret");
+        match config.auth_mode() {
+            Some(Auth::Password { username, .. }) => assert_eq!(username, "app"),
+            other => panic!("expected password auth, got {other:?}"),
+        }
     }
 
     #[tokio::test]
