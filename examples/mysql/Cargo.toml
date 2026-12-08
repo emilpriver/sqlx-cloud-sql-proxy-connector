@@ -1,0 +1,9 @@
+[package]
+name = "mysql-example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "mysql"] }
+sqlx-cloud-sql-proxy = { path = "../../", features = ["mysql"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

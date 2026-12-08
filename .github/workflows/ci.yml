@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Unit Tests & Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy (feature matrix)
+        run: |
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo clippy --features postgres --all-targets -- -D warnings
+          cargo clippy --features mysql --all-targets -- -D warnings
+          cargo clippy --features mariadb --all-targets -- -D warnings
+          cargo clippy --all-features --all-targets -- -D warnings
+
+      - name: Unit, doc, and mock-proxy integration tests
+        run: |
+          cargo test --no-default-features
+          cargo test --features postgres
+          cargo test --features mysql
+          cargo test --features mariadb
+          cargo test --all-features
+
+      - name: Check docs build
+        run: cargo doc --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Check standalone examples
+        run: |
+          cargo check --manifest-path examples/postgres/Cargo.toml
+          cargo check --manifest-path examples/mysql/Cargo.toml
+          cargo check --manifest-path examples/mariadb/Cargo.toml
+
+  msrv:
+    name: MSRV Check (Rust 1.94)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV compatibility
+        run: cargo check --all-features --all-targets
+
+  integration:
+    name: Integration Tests (PostgreSQL, MySQL, MariaDB)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: testuser
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: testdb
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -U testuser -d testdb"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: rootpass
+          MYSQL_USER: testuser
+          MYSQL_PASSWORD: testpass
+          MYSQL_DATABASE: testdb
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u testuser -ptestpass"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: rootpass
+          MARIADB_USER: testuser
+          MARIADB_PASSWORD: testpass
+          MARIADB_DATABASE: testdb
+        ports:
+          - 13307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run container end-to-end integration tests
+        run: cargo test --all-features --test sqlx_containers -- --ignored --nocapture
+        env:
+          TEST_POSTGRES_PORT: 15432
+          TEST_MYSQL_PORT: 13306
+          TEST_MARIADB_PORT: 13307

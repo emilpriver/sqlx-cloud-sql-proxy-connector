@@ -1,0 +1,60 @@
+[package]
+name = "sqlx-cloud-sql-proxy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+authors = ["Emil Privér", "Markus Schirp <mbj@schirp-dso.com>"]
+description = "Cloud SQL Auth Proxy connector for Rust with first-class SQLx support for PostgreSQL, MySQL, and MariaDB"
+license = "MIT"
+repository = "https://github.com/emilpriver/sqlx-cloud-sql-proxy-connector"
+readme = "README.md"
+keywords = ["gcp", "cloud-sql", "sqlx", "postgres", "mysql"]
+categories = ["database", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+postgres = ["dep:sqlx", "sqlx/postgres", "tokio/rt", "tokio/time"]
+mysql = ["dep:sqlx", "sqlx/mysql", "tokio/rt", "tokio/time"]
+mariadb = ["mysql"]
+test-util = []
+
+[lints.rust]
+let_underscore_drop = "deny"
+missing_docs = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(docsrs)'] }
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+ignored_unit_patterns = "deny"
+must_use_candidate = "deny"
+return_self_not_must_use = "deny"
+uninlined_format_args = "deny"
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
+google-cloud-auth = "1"
+google-cloud-gax = "1"
+google-cloud-sql-v1 = "2"
+ipnet = { version = "2", features = ["serde"] }
+log = "0.4"
+nom = "8"
+pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio"], optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync"] }
+tokio-rustls = "0.26"
+yasna = { version = "0.6", features = ["std", "time"] }
+
+[dev-dependencies]
+serde_json = "1"
+time = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
