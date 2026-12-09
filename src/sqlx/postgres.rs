@@ -164,7 +164,7 @@ impl PgCloudSqlConfig {
 
     /// Override how often IAM login tokens are refreshed on the pool.
     ///
-    /// Defaults to [`DEFAULT_IAM_TOKEN_REFRESH_INTERVAL`] (45 minutes).
+    /// Defaults to [`DEFAULT_IAM_TOKEN_REFRESH_INTERVAL`] (1 minute).
     pub fn refresh_interval(mut self, interval: Duration) -> Self {
         self.refresh_interval = interval;
         self

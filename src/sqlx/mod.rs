@@ -277,9 +277,15 @@ fn read_value(rest: &str) -> Result<(String, &str), SqlxError> {
 
 /// Default interval between IAM login-token refreshes for `sqlx` pools.
 ///
-/// Cloud SQL OAuth login tokens are valid for roughly one hour; refreshing
-/// every 45 minutes keeps newly opened pool connections well inside validity.
-pub const DEFAULT_IAM_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(45 * 60);
+/// Each refresh re-reads the token from the credentials' in-memory cache, which
+/// renews it in the background a few minutes before expiry and retries
+/// transient failures on its own. Polling that cache every minute keeps the
+/// pool's password at most a minute behind it, so a token is never used past
+/// its expiry even when the cached token was already partly aged when read.
+pub const DEFAULT_IAM_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Delay before retrying after a failed IAM login-token refresh.
+const IAM_TOKEN_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Errors returned by the `sqlx` Cloud SQL connector helpers.
 #[derive(Debug, thiserror::Error)]
@@ -547,24 +553,13 @@ impl LocalProxyGuard {
             Some((token_source, refresh_interval, build_options)) => {
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(refresh_interval);
-                    interval.tick().await; // skip immediate first tick
-                    tokio::pin!(close_event);
-                    loop {
-                        tokio::select! {
-                            () = &mut close_event => break,
-                            _ = interval.tick() => {
-                                match token_source.login_token().await {
-                                    Ok(token) => {
-                                        pool.set_connect_options(build_options(token.expose()));
-                                    }
-                                    Err(error) => {
-                                        log::error!("Cloud SQL IAM login token refresh failed: {error}");
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    refresh_login_token(
+                        || token_source.login_token(),
+                        move |token| pool.set_connect_options(build_options(token.expose())),
+                        refresh_interval,
+                        close_event,
+                    )
+                    .await;
                     if let Some(tx) = shutdown_tx {
                         // Intentional: receiver may already be dropped if the proxy exited first.
                         let _ = tx.send(());
@@ -588,6 +583,47 @@ impl LocalProxyGuard {
             // Intentional: receiver may already be dropped if the proxy task already exited.
             let _ = tx.send(());
         }
+    }
+}
+
+/// Re-fetch the IAM login token every `refresh_interval` and hand it to
+/// `apply` until `close` resolves.
+///
+/// A failed fetch is retried after [`IAM_TOKEN_RETRY_DELAY`] instead of
+/// waiting a full interval, so a transient failure cannot leave the pool
+/// holding an expired token.
+async fn refresh_login_token<T, E, Fut>(
+    mut fetch: impl FnMut() -> Fut,
+    mut apply: impl FnMut(T),
+    refresh_interval: Duration,
+    close: impl Future<Output = ()>,
+) where
+    Fut: Future<Output = Result<T, E>>,
+    E: fmt::Display,
+{
+    tokio::pin!(close);
+    let mut delay = refresh_interval;
+    loop {
+        let result = tokio::select! {
+            () = &mut close => break,
+            result = async {
+                tokio::time::sleep(delay).await;
+                fetch().await
+            } => result,
+        };
+        delay = match result {
+            Ok(token) => {
+                apply(token);
+                refresh_interval
+            }
+            Err(error) => {
+                let retry = IAM_TOKEN_RETRY_DELAY.min(refresh_interval);
+                log::warn!(
+                    "Cloud SQL IAM login token refresh failed, retrying in {retry:?}: {error}"
+                );
+                retry
+            }
+        };
     }
 }
 
@@ -716,6 +752,49 @@ mod tests {
         assert!(debug.contains("admin"));
         assert!(!debug.contains("super-secret-value"));
         assert!(debug.contains("***"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_retries_quickly_after_failure() {
+        let interval = Duration::from_secs(60);
+        let mut results = vec![
+            Ok("second"),
+            Err("metadata server unavailable"),
+            Ok("first"),
+        ];
+        let applied = std::sync::Mutex::new(Vec::new());
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+
+        let refresh = refresh_login_token(
+            || {
+                let next = results.pop().expect("no more scripted results");
+                async move { next }
+            },
+            |token| {
+                applied
+                    .lock()
+                    .expect("lock")
+                    .push((token, started.elapsed()));
+            },
+            interval,
+            async move {
+                let _ = close_rx.await;
+            },
+        );
+        let stop = async move {
+            tokio::time::sleep(Duration::from_secs(150)).await;
+            let _ = close_tx.send(());
+        };
+        tokio::join!(refresh, stop);
+
+        assert_eq!(
+            *applied.lock().expect("lock"),
+            vec![
+                ("first", interval),
+                ("second", 2 * interval + IAM_TOKEN_RETRY_DELAY),
+            ]
+        );
     }
 
     #[test]
